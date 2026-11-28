@@ -65,6 +65,8 @@ class PROTOBUF_EXPORT ThreadSafeArena {
   ~ThreadSafeArena();
 
   uint64_t Reset();
+  uint64_t ResetKeepBlocks();
+  void BindToCurrentThread() noexcept;
 
   uint64_t SpaceAllocated() const;
   uint64_t SpaceUsed() const;
@@ -142,7 +144,7 @@ class PROTOBUF_EXPORT ThreadSafeArena {
   // Members are declared here to track sizeof(ThreadSafeArena) and hotness
   // centrally.
 
-  // Unique for each arena. Changes on Reset().
+  // Invalidates cached SerialArena pointers on reset or transfer of the first arena.
   uint64_t tag_and_id_ = 0;
 
   TaggedAllocationPolicyPtr alloc_policy_;  // Tagged pointer to AllocPolicy.
@@ -225,7 +227,14 @@ class PROTOBUF_EXPORT ThreadSafeArena {
   // Releases all memory except the first block which it returns. The first
   // block might be owned by the user and thus need some extra checks before
   // deleting.
-  SizedPtr Free();
+  template <typename Deallocator>
+  SizedPtr Free(Deallocator deallocator);
+  template <bool keep_blocks>
+  uint64_t ResetImpl();
+  SizedPtr GetBlock(size_t last_size, size_t min_bytes);
+  struct RetainedBlocks;
+  RetainedBlocks* GetRetainedBlocks() const;
+  void ReleaseRetainedBlocks(RetainedBlocks* retained);
 
   // ThreadCache is accessed very frequently, so we align it such that it's
   // located within a single cache line.

@@ -471,6 +471,17 @@ class PROTOBUF_EXPORT PROTOBUF_ALIGNAS(8)
   // of the allocated blocks. This method is not thread-safe.
   uint64_t Reset() { return impl_.Reset(); }
 
+  // Runs the same cleanups as Reset(), retaining the arena's data blocks for
+  // allocations in the next lifetime, including allocations on other threads.
+  // Owned objects and auxiliary cleanup/string storage are still released.
+  // Returns SpaceAllocated() before the reset. Requires exclusive access.
+  // Reset() or destruction releases the retained storage.
+  uint64_t ResetKeepBlocks() { return impl_.ResetKeepBlocks(); }
+
+  // Transfers the first serial arena to the calling thread. Existing allocations
+  // and registered cleanups remain intact. Requires exclusive access.
+  void BindToCurrentThread() noexcept { impl_.BindToCurrentThread(); }
+
   // Adds |object| to a list of heap-allocated objects to be freed with |delete|
   // when the arena is destroyed or reset.
   template <typename T>

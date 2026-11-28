@@ -1915,7 +1915,10 @@ cc_test(
 
 cc_test(
     name = "arena_unittest",
-    srcs = ["arena_unittest.cc"],
+    srcs = [
+        "arena_keep_blocks_test.cc",
+        "arena_unittest.cc",
+    ],
     copts = COPTS + select({
         "//build_defs:config_msvc": [],
         "//conditions:default": [

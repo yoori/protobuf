@@ -108,6 +108,67 @@ class GetDeallocator {
 
 }  // namespace
 
+// Only arenas that have kept data blocks need this state. The tagged policy
+// preserves the layout of Arena and the original policy in its initial block.
+struct ThreadSafeArena::RetainedBlocks : AllocationPolicy {
+  explicit RetainedBlocks(TaggedAllocationPolicyPtr original)
+      : AllocationPolicy(original.get() ? *original.get() : AllocationPolicy{}),
+        original_policy(original) {}
+
+  struct Block {
+    Block* next;
+    size_t size;
+  };
+  static_assert(sizeof(Block) <= kBlockHeaderSize, "");
+
+  void Push(SizedPtr mem) {
+    head = new (mem.p) Block{head, mem.n};
+    internal::PoisonMemoryRegion(head + 1, mem.n - sizeof(Block));
+  }
+
+  TaggedAllocationPolicyPtr original_policy;
+  Block* head = nullptr;
+  std::atomic<size_t> bytes{0};
+};
+
+ThreadSafeArena::RetainedBlocks* ThreadSafeArena::GetRetainedBlocks() const {
+  return alloc_policy_.has_retained_blocks()
+             ? static_cast<RetainedBlocks*>(
+                   const_cast<AllocationPolicy*>(AllocPolicy()))
+             : nullptr;
+}
+
+SizedPtr ThreadSafeArena::GetBlock(size_t last_size, size_t min_bytes) {
+  auto* retained = GetRetainedBlocks();
+  if (retained != nullptr && retained->bytes.load(std::memory_order_relaxed)) {
+    absl::MutexLock lock(&mutex_);
+    for (auto** link = &retained->head; *link; link = &(*link)->next) {
+      auto* block = *link;
+      if (block->size - kBlockHeaderSize < min_bytes) continue;
+      *link = block->next;
+      const size_t size = block->size;
+      retained->bytes.store(retained->bytes.load(std::memory_order_relaxed) - size,
+                            std::memory_order_relaxed);
+      internal::UnpoisonMemoryRegion(block, size);
+      return {block, size};
+    }
+  }
+  return AllocateBlock(AllocPolicy(), last_size, min_bytes);
+}
+
+void ThreadSafeArena::ReleaseRetainedBlocks(RetainedBlocks* retained) {
+  auto deallocate = GetDeallocator(retained);
+  while (retained->head != nullptr) {
+    auto* block = retained->head;
+    retained->head = block->next;
+    const size_t size = block->size;
+    internal::UnpoisonMemoryRegion(block, size);
+    deallocate({block, size});
+  }
+  alloc_policy_ = retained->original_policy;
+  delete retained;
+}
+
 namespace cleanup {
 struct ChunkList::Chunk {
   CleanupNode* First() { return reinterpret_cast<CleanupNode*>(this + 1); }
@@ -318,7 +379,7 @@ void SerialArena::AllocateNewBlock(size_t n) {
   // but with a CPU regression. The regression might have been an artifact of
   // the microbenchmark.
 
-  auto mem = AllocateBlock(parent_.AllocPolicy(), old_head->size, n);
+  auto mem = parent_.GetBlock(old_head->size, n);
   AddSpaceAllocated(mem.n);
   ThreadSafeArenaStats::RecordAllocateStats(parent_.arena_stats_.MutableStats(),
                                             /*used=*/used,
@@ -749,7 +810,8 @@ ThreadSafeArena::~ThreadSafeArena() {
   // refer to memory in other blocks.
   CleanupList();
 
-  auto mem = Free();
+  if (auto* retained = GetRetainedBlocks()) ReleaseRetainedBlocks(retained);
+  auto mem = Free(GetDeallocator(AllocPolicy()));
   if (alloc_policy_.is_user_owned_initial_block()) {
     // Unpoison the initial block, now that it's going back to the user.
     internal::UnpoisonMemoryRegion(mem.p, mem.n);
@@ -758,9 +820,8 @@ ThreadSafeArena::~ThreadSafeArena() {
   }
 }
 
-SizedPtr ThreadSafeArena::Free() {
-  auto deallocator = GetDeallocator(alloc_policy_.get());
-
+template <typename Deallocator>
+SizedPtr ThreadSafeArena::Free(Deallocator deallocator) {
   WalkSerialArenaChunk([&](SerialArenaChunk* chunk) {
     absl::Span<std::atomic<SerialArena*>> span = chunk->arenas();
     // Walks arenas backward to handle the first serial arena the last. Freeing
@@ -784,8 +845,31 @@ SizedPtr ThreadSafeArena::Free() {
   return first_arena_.Free(deallocator);
 }
 
-uint64_t ThreadSafeArena::Reset() {
+uint64_t ThreadSafeArena::Reset() { return ResetImpl<false>(); }
+
+uint64_t ThreadSafeArena::ResetKeepBlocks() { return ResetImpl<true>(); }
+
+void ThreadSafeArena::BindToCurrentThread() noexcept {
+  auto* owner = &thread_cache();
+  if (first_owner_ == owner) return;
+
+  // The previous owner can still have first_arena_ cached under the old id.
+  tag_and_id_ = GetNextLifeCycleId();
+  first_owner_ = owner;
+  CacheSerialArena(&first_arena_);
+}
+
+template <bool keep_blocks>
+uint64_t ThreadSafeArena::ResetImpl() {
   const size_t space_allocated = SpaceAllocated();
+
+  auto* retained = GetRetainedBlocks();
+  if (keep_blocks && retained == nullptr &&
+      (first_arena_.head()->next || !head_.load(std::memory_order_relaxed)->IsSentry())) {
+    retained = new RetainedBlocks(alloc_policy_);
+    alloc_policy_.set_policy(retained);
+    alloc_policy_.set_has_retained_blocks();
+  }
 
   // Have to do this in a first pass, because some of the destructors might
   // refer to memory in other blocks.
@@ -793,18 +877,24 @@ uint64_t ThreadSafeArena::Reset() {
   // Reset the first arena's cleanup list.
   first_arena_.cleanup_list_ = cleanup::ChunkList();
 
-  // Discard all blocks except the first one. Whether it is user-provided or
-  // allocated, always reuse the first block for the first arena.
-  auto mem = Free();
+  SizedPtr mem;
+  if (keep_blocks && retained != nullptr) {
+    size_t bytes = retained->bytes.load(std::memory_order_relaxed);
+    mem = Free([&](SizedPtr block) {
+      retained->Push(block);
+      bytes += block.n;
+    });
+    retained->bytes.store(bytes, std::memory_order_relaxed);
+  } else {
+    if (retained != nullptr) ReleaseRetainedBlocks(retained);
+    mem = Free(GetDeallocator(AllocPolicy()));
+    retained = nullptr;
+  }
 
-  // Reset the first arena with the first block. This avoids redundant
-  // free / allocation and re-allocating for AllocationPolicy. Adjust offset if
-  // we need to preserve alloc_policy_.
-  if (alloc_policy_.is_user_owned_initial_block() ||
-      alloc_policy_.get() != nullptr) {
-    size_t offset = alloc_policy_.get() == nullptr
-                        ? kBlockHeaderSize
-                        : kBlockHeaderSize + kAllocPolicySize;
+  // Only the original policy occupies space in the initial block.
+  const auto& original = retained ? retained->original_policy : alloc_policy_;
+  if (original.is_user_owned_initial_block() || original.get() != nullptr) {
+    const size_t offset = kBlockHeaderSize + (original.get() ? kAllocPolicySize : 0);
     ABSL_ANNOTATE_MEMORY_IS_UNINITIALIZED(static_cast<char*>(mem.p) + offset,
                                           mem.n - offset);
     first_arena_.Init(new (mem.p) ArenaBlock{nullptr, mem.n}, offset);
@@ -895,7 +985,8 @@ void ThreadSafeArena::VisitSerialArena(Callback fn) const {
 }
 
 uint64_t ThreadSafeArena::SpaceAllocated() const {
-  uint64_t space_allocated = 0;
+  auto* retained = GetRetainedBlocks();
+  uint64_t space_allocated = retained ? retained->bytes.load(std::memory_order_relaxed) : 0;
   VisitSerialArena([&space_allocated](const SerialArena* serial) {
     space_allocated += serial->SpaceAllocated();
   });
@@ -910,7 +1001,9 @@ uint64_t ThreadSafeArena::SpaceUsed() const {
     // subtracted from SpaceUsed.
     space_used += serial->SpaceUsed() - kSerialArenaSize;
   });
-  return space_used - (alloc_policy_.get() ? sizeof(AllocationPolicy) : 0);
+  auto* retained = GetRetainedBlocks();
+  const auto& original = retained ? retained->original_policy : alloc_policy_;
+  return space_used - (original.get() ? sizeof(AllocationPolicy) : 0);
 }
 
 template <AllocationClient alloc_client>
@@ -969,7 +1062,7 @@ SerialArena* ThreadSafeArena::GetSerialArenaFallback(size_t n) {
     // have any blocks yet.  So we'll allocate its first block now. It must be
     // big enough to host SerialArena and the pending request.
     serial = SerialArena::New(
-        AllocateBlock(alloc_policy_.get(), 0, n + kSerialArenaSize), *this);
+        GetBlock(0, n + kSerialArenaSize), *this);
 
     AddSerialArena(id, serial);
   }

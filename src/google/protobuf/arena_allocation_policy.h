@@ -77,11 +77,15 @@ class TaggedAllocationPolicyPtr {
     set_mask<kUserOwnedInitialBlock>(v);
   }
 
+  bool has_retained_blocks() const { return get_mask<kRetainedBlocks>() != 0; }
+  void set_has_retained_blocks() { set_mask<kRetainedBlocks>(true); }
+
   uintptr_t get_raw() const { return policy_; }
 
  private:
   enum : uintptr_t {
     kUserOwnedInitialBlock = 1,
+    kRetainedBlocks = 2,
   };
 
   static constexpr uintptr_t kTagsMask = 7;
